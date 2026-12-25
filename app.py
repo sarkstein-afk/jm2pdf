@@ -202,6 +202,8 @@ def register():
             save_users(users)
             session["user"] = username
             return _goto("/")
+        return (render_template("login.html", mode="register", error=error, username=username,
+                                allow_register=True, next="/", code_required=bool(REGISTER_CODE)), 400)
     return render_template("login.html", mode="register", error=error, username=username,
                            allow_register=True, next="/", code_required=bool(REGISTER_CODE))
 
