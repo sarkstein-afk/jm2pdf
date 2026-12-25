@@ -2,8 +2,8 @@
 
 输入 JM 号，点一下，自动下载整本 PDF（附原图 ZIP 和封面）。两种用法：
 
-- **自己搭公网站点**：登录后输入 JM 号 → 点「下载 PDF」→ 服务器拉图打包 → 浏览器自动下载。
-- **本机/手机本机跑**：Windows 双击 `start.bat` 或运行 `install-windows.bat`，手机用 Termux（见 [README-MOBILE.md](README-MOBILE.md)）；同样点一下自动下载。
+- **公网站点（公开、免登录）**：打开页面输入 JM 号 → 点「下载 PDF」→ 服务器拉图打包 → 浏览器自动下载；**文件发完立即从服务器删除**，不占空间。
+- **本机/手机本机跑**：Windows 双击 `start.bat` 或运行 `install-windows.bat`，手机用 Termux（见 [README-MOBILE.md](README-MOBILE.md)）；同样点一下自动下载，本机默认可保留历史。
 
 不用 Python 环境也行：直接下载 [Release 里的 jm2pdf.exe](https://github.com/sarkstein-afk/jm2pdf/releases/latest)，双击运行，浏览器自动打开。
 
@@ -12,8 +12,8 @@
 - 手机/电脑通用页面：输入 JM 号点一次 → 自动创建任务、轮询进度、完成后自动触发 PDF 下载（不用再点“下载”）
 - 下载记录：封面缩略图、标题、标签、页数、进度条；可再次下载 PDF / 原图 ZIP
 - 同一 JM 号已下载过的直接复用结果
-- 账号系统：用户名 + 密码登录（`users.json`，scrypt 哈希）；可开放注册（`ALLOW_REGISTER=1`，`REGISTER_CODE` 为邀请码，`/register` 填写）
-- 旧产物/服务端文件默认保留 14 天自动清理（`KEEP_DAYS`）
+- **用完即删**：服务器设 `DELETE_AFTER_DOWNLOAD=1` 后，文件发送完成立即删除该号的全部产物（PDF/ZIP/封面/meta），超过 `PURGE_MINUTES`（默认 30）分钟没被取走的也自动清掉
+- 账号系统可选（`AUTH=off` 时完全关闭登录，打开即用；也可用 `users.json` 账号登录 / `ALLOW_REGISTER=1` 开放注册）
 - 兼容旧版单账号 HTTP Basic（`AUTH_USER` / `AUTH_PASS`）
 
 ## 快速开始
@@ -63,11 +63,14 @@ python app.py deluser alice                 # 删除账号
 | `BASE_DIR` | 脚本/exe 同目录 | 数据目录，`output/`、`work/`、`users.json` 在其下 |
 | `URL_PREFIX` | 空 | 反向代理挂载路径（如 `/jm2pdf`），用于登录跳转 |
 | `SECRET_KEY` | 随机 | 会话签名密钥；正式部署务必固定 |
+| `AUTH` | 空 | `off` = 关闭登录，打开即用；`on` = 强制登录；空 = 按账号配置判断 |
+| `DELETE_AFTER_DOWNLOAD` | `0`（本机） | `1` = 下载完成即删除服务器产物（公网部署设 1） |
+| `PURGE_MINUTES` | `30` | 兜底清理：生成后 N 分钟未被下载就删 |
 | `AUTH_USER` / `AUTH_PASS` | 空 | 单账号登录（兼容旧版） |
 | `ALLOW_REGISTER` | 空 | `1` = 开放 `/register` 注册 |
 | `REGISTER_CODE` | 空 | 注册邀请码（设了就必须填对才能注册） |
 | `MAX_JOBS` | `1` | 同时下载任务数（服务器内存小就保持 1） |
-| `KEEP_DAYS` | `14` | 产物保留天数，`<=0` 不清理 |
+| `KEEP_DAYS` | `14` | 本机保留产物时的过期天数 |
 | `GO_WAIT` | `280` | `/go/<号>` 等待下载完成的秒数 |
 
 ## API

@@ -77,11 +77,16 @@ IMAGE_EXTS = {".webp", ".jpg", ".jpeg", ".png", ".gif", ".bmp"}
 JM_ID_RE = re.compile(r"^\d{4,12}$")
 MAX_JOBS = int(os.environ.get("MAX_JOBS", "1"))
 KEEP_DAYS = float(os.environ.get("KEEP_DAYS", "14"))
+# 下载完成后立刻删除服务器上的产物（服务器部署设 DELETE_AFTER_DOWNLOAD=1；本机默认保留）
+DELETE_AFTER_DOWNLOAD = os.environ.get("DELETE_AFTER_DOWNLOAD", "0") in ("1", "true", "yes", "on")
+# 兜底清理：已生成但 N 分钟内没被下载的产物（<=0 关闭）
+PURGE_MINUTES = float(os.environ.get("PURGE_MINUTES", "30"))
 
 AUTH_USER = os.environ.get("AUTH_USER", "")
 AUTH_PASS = os.environ.get("AUTH_PASS", "")
 ALLOW_REGISTER = os.environ.get("ALLOW_REGISTER", "") in ("1", "true", "yes", "on")
 REGISTER_CODE = os.environ.get("REGISTER_CODE", "")
+AUTH_TOGGLE = os.environ.get("AUTH", "").strip().lower()
 SECRET_KEY = os.environ.get("SECRET_KEY", "")
 PUBLIC_PREFIX = os.environ.get("URL_PREFIX", "").rstrip("/")
 USERS_FILE = BASE / "users.json"
@@ -129,6 +134,11 @@ def save_users(users):
 
 
 def auth_enabled():
+    """AUTH=off 时强制关闭登录（公网开放使用）；默认按账号配置判断。"""
+    if AUTH_TOGGLE in ("off", "0", "false", "no"):
+        return False
+    if AUTH_TOGGLE in ("on", "1", "true", "yes"):
+        return True
     return bool(load_users()) or bool(AUTH_USER and AUTH_PASS) or ALLOW_REGISTER
 
 
@@ -202,6 +212,8 @@ def login():
 
 @app.route("/register", methods=["GET", "POST"])
 def register():
+    if not auth_enabled():
+        return _goto("/")
     if not ALLOW_REGISTER:
         return Response("未开放注册\n", 404, mimetype="text/plain; charset=utf-8")
     error = ""
@@ -585,43 +597,95 @@ def download(jm_id, kind):
     path = pdf_path if kind == "pdf" else zip_path
     if not path.exists():
         return jsonify({"error": "文件还没生成"}), 404
-    return send_file(
+    resp = send_file(
         path,
         as_attachment=True,
         download_name=f"JM{jm_id}.{kind}",
         mimetype="application/pdf" if kind == "pdf" else "application/zip",
     )
+    if DELETE_AFTER_DOWNLOAD:
+        # 发完文件立即删除产物，不占服务器空间。
+        # 用后台线程重试：Linux 下可直接 unlink（已打开的句柄继续把数据发完），
+        # Windows 下要等文件句柄释放后才能删掉。
+        _schedule_purge(jm_id)
+    return resp
+
+
+def _purge_output(jm_id):
+    """删除某个 JM 号的全部产物（PDF/ZIP/封面/meta）并从内存任务表移除。"""
+    d = OUT_DIR / jm_id
+    shutil.rmtree(d, ignore_errors=True)
+    with JOBS_LOCK:
+        JOBS.pop(jm_id, None)
+
+
+def _schedule_purge(jm_id):
+    """后台重试删除：Linux 下发送中也能 unlink；Windows 下等句柄释放后再删。"""
+    def work():
+        for _ in range(120):
+            _purge_output(jm_id)
+            if not (OUT_DIR / jm_id).exists():
+                return
+            time.sleep(0.5)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _purge_later(jm_id):
+    _schedule_purge(jm_id)
 
 
 # ---------------------------------------------------------------- 自动清理
 
-def _janitor():
-    """后台清理过期产物与残留临时目录。"""
+def _sweeper():
+    """兜底清理：删掉已经生成、但 PURGE_MINUTES 分钟没被下载的产物，以及残留临时目录。"""
+    interval = 60
     while True:
-        time.sleep(3600)
+        time.sleep(interval)
         try:
-            if KEEP_DAYS > 0:
-                cutoff = time.time() - KEEP_DAYS * 86400
+            now = time.time()
+            # 1) 残留临时目录（任务已不在进行）
+            for w in WORK_DIR.iterdir():
+                if w.is_dir() and w.name not in JOBS:
+                    if w.stat().st_mtime < now - 3600:
+                        shutil.rmtree(w, ignore_errors=True)
+            # 2) 已生成未被取走的产物
+            if DELETE_AFTER_DOWNLOAD and PURGE_MINUTES > 0:
+                cutoff = now - PURGE_MINUTES * 60
                 for d in OUT_DIR.iterdir():
                     if not (d.is_dir() and JM_ID_RE.match(d.name)):
+                        continue
+                    job = JOBS.get(d.name)
+                    if job and job.get("status") in ("queued", "fetching", "downloading", "packing"):
                         continue
                     try:
                         meta = _load_meta(d.name) or {}
                         stamp = meta.get("finished_at") or d.stat().st_mtime
-                        if stamp < cutoff and d.name not in JOBS:
-                            shutil.rmtree(d, ignore_errors=True)
+                        if stamp < cutoff:
+                            _purge_output(d.name)
                     except Exception:  # noqa: BLE001
                         pass
-                for w in WORK_DIR.iterdir():
-                    if w.is_dir() and w.name not in JOBS:
-                        if w.stat().st_mtime < time.time() - 3600:
-                            shutil.rmtree(w, ignore_errors=True)
+            # 3) 本机模式（保留产物）仍按 KEEP_DAYS 清理旧文件
+            if not DELETE_AFTER_DOWNLOAD and KEEP_DAYS > 0:
+                cutoff = now - KEEP_DAYS * 86400
+                for d in OUT_DIR.iterdir():
+                    if not (d.is_dir() and JM_ID_RE.match(d.name)):
+                        continue
+                    job = JOBS.get(d.name)
+                    if job and job.get("status") in ("queued", "fetching", "downloading", "packing"):
+                        continue
+                    try:
+                        meta = _load_meta(d.name) or {}
+                        stamp = meta.get("finished_at") or d.stat().st_mtime
+                        if stamp < cutoff:
+                            _purge_output(d.name)
+                    except Exception:  # noqa: BLE001
+                        pass
         except Exception as exc:  # noqa: BLE001
-            print("janitor:", exc, flush=True)
+            print("sweeper:", exc, flush=True)
 
 
 def _start_janitor():
-    threading.Thread(target=_janitor, daemon=True).start()
+    threading.Thread(target=_sweeper, daemon=True).start()
 
 
 # ---------------------------------------------------------------- 命令行
