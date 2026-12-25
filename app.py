@@ -1,18 +1,23 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""JM -> PDF 下载站：服务器只做解析/封面预览，下载在用户本机完成。
+"""JM -> PDF：输入 JM 号，一键下载整本 PDF（附原图 ZIP）。
 
-同一份代码两种用法：
-  * 服务器（公网）：解析 JM 号信息并只抓一张封面用于预览，真正的下载交给用户电脑上的本地下载器。
-  * 本地（127.0.0.1:8765）：完整下载 / 打包 / 交付 PDF；支持 ?jm=<号>&auto=1 一键下载。
+用法：
+  python app.py                         启动网站（默认 http://127.0.0.1:8765/）
+  python app.py adduser <用户> [密码]    新建登录账号
+  python app.py deluser <用户>
+  python app.py listusers
 
 环境变量：
   PORT / HOST / BASE_DIR / MAX_JOBS
-  URL_PREFIX   反向代理挂载路径，例如 /jm2pdf（本地留空）
-  SECRET_KEY   会话签名密钥
-  AUTH_USER / AUTH_PASS   兼容旧版单账号（可选）
-  ALLOW_REGISTER = 1 时开放注册，REGISTER_CODE 为邀请码（可选）
-命令行：python app.py adduser <用户名> [密码] | deluser <用户名> | listusers
+  URL_PREFIX      反向代理挂载路径（如 /jm2pdf；本机留空）
+  SECRET_KEY      会话签名密钥
+  AUTH_USER / AUTH_PASS   兼容旧版单账号 Basic 认证（可选）
+  ALLOW_REGISTER  =1 时开放注册；REGISTER_CODE 为注册邀请码
+  KEEP_DAYS       生成的文件保留天数（默认 14；<=0 表示不清理）
+  GO_WAIT         /go 等待下载完成的最长秒数（默认 280）
+
+打包成 exe 时自动把数据目录放在 exe 同目录（不可写则用 %LOCALAPPDATA%\\jm2pdf）。
 """
 import base64
 import io
@@ -24,6 +29,7 @@ import sys
 import threading
 import time
 import zipfile
+from datetime import timedelta
 from pathlib import Path
 from urllib.parse import quote
 
@@ -42,7 +48,26 @@ from flask import (
 from PIL import Image
 from werkzeug.security import check_password_hash, generate_password_hash
 
-BASE = Path(os.environ.get("BASE_DIR", Path(__file__).resolve().parent)).resolve()
+FROZEN = getattr(sys, "frozen", False)
+RESOURCE_DIR = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parent))
+EXE_DIR = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
+
+
+def _pick_base_dir():
+    env = os.environ.get("BASE_DIR")
+    if env:
+        return Path(env).resolve()
+    try:
+        (EXE_DIR / "output").mkdir(parents=True, exist_ok=True)
+        (EXE_DIR / "work").mkdir(parents=True, exist_ok=True)
+        return EXE_DIR
+    except OSError:
+        fallback = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "jm2pdf"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+BASE = _pick_base_dir()
 OUT_DIR = BASE / "output"
 WORK_DIR = BASE / "work"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -50,30 +75,29 @@ WORK_DIR.mkdir(parents=True, exist_ok=True)
 
 IMAGE_EXTS = {".webp", ".jpg", ".jpeg", ".png", ".gif", ".bmp"}
 JM_ID_RE = re.compile(r"^\d{4,12}$")
-MAX_JOBS = int(os.environ.get("MAX_JOBS", "2"))
+MAX_JOBS = int(os.environ.get("MAX_JOBS", "1"))
+KEEP_DAYS = float(os.environ.get("KEEP_DAYS", "14"))
 
 AUTH_USER = os.environ.get("AUTH_USER", "")
 AUTH_PASS = os.environ.get("AUTH_PASS", "")
 ALLOW_REGISTER = os.environ.get("ALLOW_REGISTER", "") in ("1", "true", "yes", "on")
 REGISTER_CODE = os.environ.get("REGISTER_CODE", "")
-PREVIEW_ONLY = os.environ.get("PREVIEW_ONLY", "") in ("1", "true", "yes", "on")
 SECRET_KEY = os.environ.get("SECRET_KEY", "")
 PUBLIC_PREFIX = os.environ.get("URL_PREFIX", "").rstrip("/")
 USERS_FILE = BASE / "users.json"
 USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{2,24}$")
 PUBLIC_PATHS = ("/healthz", "/login", "/register", "/logout", "/favicon.ico")
 
-app = Flask(__name__)
+app = Flask(__name__, template_folder=str(RESOURCE_DIR / "templates"), static_folder=None)
 app.config["JSON_AS_ASCII"] = False
 app.config["SESSION_COOKIE_NAME"] = "jm2pdf_session"
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.secret_key = SECRET_KEY or ("jm2pdf-dev-" + os.urandom(16).hex())
+app.permanent_session_lifetime = timedelta(days=30)
 
 JOBS = {}
 JOBS_LOCK = threading.Lock()
 SEM = threading.Semaphore(MAX_JOBS)
-PREVIEW_LOCKS = {}
-PREVIEW_LOCKS_GUARD = threading.Lock()
 
 
 # ---------------------------------------------------------------- 账号 / 鉴权
@@ -165,6 +189,7 @@ def login():
         pwd = request.form.get("password", "")
         if check_credentials(username, pwd):
             session["user"] = username
+            session.permanent = True
             return _goto(nxt)
         return (
             render_template("login.html", mode="login", error="用户名或密码不对", next=nxt,
@@ -201,6 +226,7 @@ def register():
             users[username] = generate_password_hash(pwd)
             save_users(users)
             session["user"] = username
+            session.permanent = True
             return _goto("/")
         return (render_template("login.html", mode="register", error=error, username=username,
                                 allow_register=True, next="/", code_required=bool(REGISTER_CODE)), 400)
@@ -303,74 +329,7 @@ def build_zip(images, zip_path):
     tmp.replace(zip_path)
 
 
-# ---------------------------------------------------------------- 解析（只抓封面）
-
-_CLIENT = None
-_CLIENT_LOCK = threading.Lock()
-
-
-def _get_client():
-    global _CLIENT
-    if _CLIENT is None:
-        with _CLIENT_LOCK:
-            if _CLIENT is None:
-                _CLIENT = jmcomic.JmOption.default().new_jm_client()
-    return _CLIENT
-
-
-def _preview_lock(jm_id):
-    with PREVIEW_LOCKS_GUARD:
-        return PREVIEW_LOCKS.setdefault(jm_id, threading.Lock())
-
-
-def fetch_preview(jm_id):
-    """解析作品信息并只下载第一页作为封面。"""
-    client = _get_client()
-    album = client.get_album_detail(jm_id)
-    info = {
-        "jm_id": jm_id,
-        "title": getattr(album, "name", "") or "",
-        "pages": int(getattr(album, "page_count", 0) or 0),
-        "tags": list(getattr(album, "tags", []) or []),
-    }
-    _merge_meta(jm_id, info)
-    try:
-        photo = album[0]
-        if getattr(photo, "page_arr", None) is None:
-            photo = client.get_photo_detail(photo.photo_id)
-        img = photo[0]
-        tmp = WORK_DIR / (jm_id + ".cover.webp")
-        if tmp.exists():
-            tmp.unlink()
-        try:
-            client.download_image(img.download_url, str(tmp), scramble_id=img.scramble_id)
-            save_cover(tmp, _cover_path(jm_id))
-        finally:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
-    except Exception as exc:  # noqa: BLE001
-        print(f"[{jm_id}] cover fetch failed: {exc}", flush=True)
-    _merge_meta(jm_id, {"fetched_at": time.time()})
-    return _load_meta(jm_id) or info
-
-
-def _preview_payload(jm_id, meta, cached=False):
-    cover = _cover_path(jm_id)
-    ver = int(meta.get("fetched_at") or meta.get("finished_at") or 0)
-    return {
-        "jm_id": jm_id,
-        "title": meta.get("title", ""),
-        "pages": meta.get("pages", 0),
-        "tags": meta.get("tags", []),
-        "has_cover": cover.exists(),
-        "cover_url": f"api/cover/{jm_id}?v={ver}",
-        "cached": cached,
-    }
-
-
-# ---------------------------------------------------------------- 任务（整本下载 + 打包）
+# ---------------------------------------------------------------- 下载任务
 
 def run_job(jm_id):
     job = JOBS[jm_id]
@@ -445,7 +404,7 @@ def _job_payload(jm_id, job=None):
         if meta:
             _, pdf_path, zip_path, _ = _out_paths(jm_id)
             if not pdf_path.exists():
-                return None  # 只有预览缓存，不算任务
+                return None
             return {
                 "jm_id": jm_id,
                 "status": "done",
@@ -491,77 +450,17 @@ def _job_from_meta(jm_id, meta):
     }
 
 
-# ---------------------------------------------------------------- 路由
-
-@app.route("/healthz", methods=["GET", "OPTIONS"])
-def healthz():
-    if request.method == "OPTIONS":
-        return ("", 204)
-    return Response("ok", mimetype="text/plain")
-
-
-@app.after_request
-def _health_cors(resp):
-    if request.path == "/healthz":
-        resp.headers["Access-Control-Allow-Origin"] = "*"
-        resp.headers["Access-Control-Allow-Private-Network"] = "true"
-        resp.headers["Access-Control-Allow-Headers"] = "*"
-    return resp
-
-
-@app.get("/")
-def index():
-    return render_template(
-        "index.html",
-        current_user=session.get("user"),
-        local_mode=not auth_enabled(),
-        preview_only=PREVIEW_ONLY,
-    )
-
-
-@app.get("/api/preview/<jm_id>")
-def api_preview(jm_id):
-    if not JM_ID_RE.match(jm_id):
-        return jsonify({"error": "JM 号必须是 4~12 位数字"}), 400
-    meta = _load_meta(jm_id)
-    if meta and _cover_path(jm_id).exists():
-        return jsonify(_preview_payload(jm_id, meta, cached=True))
-    lock = _preview_lock(jm_id)
-    lock.acquire()
-    try:
-        meta = _load_meta(jm_id)
-        if meta and _cover_path(jm_id).exists():
-            return jsonify(_preview_payload(jm_id, meta, cached=True))
-        try:
-            meta = fetch_preview(jm_id)
-        except Exception as exc:  # noqa: BLE001
-            msg = f"{type(exc).__name__}: {exc}"[:300]
-            return jsonify({"error": "解析失败：" + msg}), 502
-    finally:
-        lock.release()
-    return jsonify(_preview_payload(jm_id, meta, cached=False))
-
-
-@app.post("/api/jobs")
-def create_job():
-    if PREVIEW_ONLY:
-        return jsonify({"error": "公网站点只做封面预览，整本下载请用本地下载器"}), 403
-    body = request.get_json(silent=True) or {}
-    jm_id = str(body.get("jm_id", "")).strip()
-    if not JM_ID_RE.match(jm_id):
-        return jsonify({"error": "JM 号必须是 4~12 位数字"}), 400
-
+def _ensure_job(jm_id):
+    """返回 (job, created_new_thread)。已有结果或进行中的任务直接复用。"""
     with JOBS_LOCK:
         existing = JOBS.get(jm_id)
         if existing and existing["status"] in ("queued", "fetching", "downloading", "packing"):
-            return jsonify(_job_payload(jm_id, existing)), 202
-
+            return existing, False
         _, pdf_path, _, _ = _out_paths(jm_id)
         if pdf_path.exists():
             meta = _load_meta(jm_id) or {}
             JOBS.setdefault(jm_id, _job_from_meta(jm_id, meta))
-            return jsonify(_job_payload(jm_id, JOBS[jm_id])), 200
-
+            return JOBS[jm_id], False
         job = {
             "jm_id": jm_id,
             "status": "queued",
@@ -577,15 +476,62 @@ def create_job():
             "finished": None,
         }
         JOBS[jm_id] = job
-
     threading.Thread(target=run_job, args=(jm_id,), daemon=True).start()
+    return job, True
+
+
+@app.get("/go/<jm_id>")
+def go_download(jm_id):
+    """一键下载入口：等任务完成后直接 302 到 PDF（手机浏览器点了就收文件）。"""
+    if not JM_ID_RE.match(jm_id):
+        return Response("JM 号必须是 4~12 位数字\n", 400, mimetype="text/plain; charset=utf-8")
+    _ensure_job(jm_id)
+    deadline = time.time() + float(os.environ.get("GO_WAIT", "280"))
+    while time.time() < deadline:
+        payload = _job_payload(jm_id)
+        if payload and payload["status"] == "done":
+            return redirect(PUBLIC_PREFIX + f"/api/download/{jm_id}/pdf")
+        if payload and payload["status"] == "error":
+            return Response("下载失败：" + payload.get("error", "未知错误") + "\n", 502,
+                            mimetype="text/plain; charset=utf-8")
+        time.sleep(1.0)
+    return Response("还在下载中，请稍后刷新本页。\n", 202, mimetype="text/plain; charset=utf-8")
+
+
+# ---------------------------------------------------------------- 路由
+
+@app.route("/healthz", methods=["GET", "OPTIONS"])
+def healthz():
+    if request.method == "OPTIONS":
+        return ("", 204)
+    return Response("ok", mimetype="text/plain")
+
+
+@app.after_request
+def _health_cors(resp):
+    if request.path == "/healthz":
+        resp.headers["Access-Control-Allow-Origin"] = "*"
+        resp.headers["Access-Control-Allow-Headers"] = "*"
+    return resp
+
+
+@app.get("/")
+def index():
+    return render_template("index.html", current_user=session.get("user"))
+
+
+@app.post("/api/jobs")
+def create_job():
+    body = request.get_json(silent=True) or {}
+    jm_id = str(body.get("jm_id", "")).strip()
+    if not JM_ID_RE.match(jm_id):
+        return jsonify({"error": "JM 号必须是 4~12 位数字"}), 400
+    job, _ = _ensure_job(jm_id)
     return jsonify(_job_payload(jm_id, job)), 202
 
 
 @app.get("/api/jobs/<jm_id>")
 def get_job(jm_id):
-    if PREVIEW_ONLY:
-        return jsonify({"error": "公网站点只做封面预览"}), 404
     payload = _job_payload(jm_id)
     if payload is None:
         return jsonify({"error": "还没有这个任务"}), 404
@@ -594,8 +540,6 @@ def get_job(jm_id):
 
 @app.get("/api/jobs")
 def list_jobs():
-    if PREVIEW_ONLY:
-        return jsonify([])
     ids = set(JOBS.keys())
     if OUT_DIR.exists():
         for d in OUT_DIR.iterdir():
@@ -616,7 +560,6 @@ def cover(jm_id):
         return jsonify({"error": "bad request"}), 400
     path = _cover_path(jm_id)
     if not path.exists():
-        # 旧产物（只有 PDF/ZIP）兜底：从 ZIP 里取第一张图做封面
         _, _, zip_path, _ = _out_paths(jm_id)
         if zip_path.exists():
             try:
@@ -636,8 +579,6 @@ def cover(jm_id):
 
 @app.get("/api/download/<jm_id>/<kind>")
 def download(jm_id, kind):
-    if PREVIEW_ONLY:
-        return jsonify({"error": "公网站点不提供下载，请用本地下载器"}), 403
     if not JM_ID_RE.match(jm_id) or kind not in ("pdf", "zip"):
         return jsonify({"error": "bad request"}), 400
     _, pdf_path, zip_path, _ = _out_paths(jm_id)
@@ -650,6 +591,37 @@ def download(jm_id, kind):
         download_name=f"JM{jm_id}.{kind}",
         mimetype="application/pdf" if kind == "pdf" else "application/zip",
     )
+
+
+# ---------------------------------------------------------------- 自动清理
+
+def _janitor():
+    """后台清理过期产物与残留临时目录。"""
+    while True:
+        time.sleep(3600)
+        try:
+            if KEEP_DAYS > 0:
+                cutoff = time.time() - KEEP_DAYS * 86400
+                for d in OUT_DIR.iterdir():
+                    if not (d.is_dir() and JM_ID_RE.match(d.name)):
+                        continue
+                    try:
+                        meta = _load_meta(d.name) or {}
+                        stamp = meta.get("finished_at") or d.stat().st_mtime
+                        if stamp < cutoff and d.name not in JOBS:
+                            shutil.rmtree(d, ignore_errors=True)
+                    except Exception:  # noqa: BLE001
+                        pass
+                for w in WORK_DIR.iterdir():
+                    if w.is_dir() and w.name not in JOBS:
+                        if w.stat().st_mtime < time.time() - 3600:
+                            shutil.rmtree(w, ignore_errors=True)
+        except Exception as exc:  # noqa: BLE001
+            print("janitor:", exc, flush=True)
+
+
+def _start_janitor():
+    threading.Thread(target=_janitor, daemon=True).start()
 
 
 # ---------------------------------------------------------------- 命令行
@@ -691,10 +663,21 @@ def _cli(argv):
     return 2
 
 
+def _main():
+    port = int(os.environ.get("PORT", "8765"))
+    host = os.environ.get("HOST", "127.0.0.1")
+    print(f"JM→PDF 站已启动: http://{host}:{port}/  base={BASE}", flush=True)
+    if FROZEN:
+        try:
+            import webbrowser
+            threading.Timer(1.5, lambda: webbrowser.open(f"http://127.0.0.1:{port}/")).start()
+        except Exception:  # noqa: BLE001
+            pass
+    app.run(host=host, port=port, threaded=True, debug=False, use_reloader=False)
+
+
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] in ("adduser", "deluser", "listusers"):
         sys.exit(_cli(sys.argv))
-    port = int(os.environ.get("PORT", "8765"))
-    host = os.environ.get("HOST", "127.0.0.1")
-    print(f"JM→PDF 站已启动: http://{host}:{port}/  base={BASE}  auth={auth_enabled()}", flush=True)
-    app.run(host=host, port=port, threaded=True, debug=False, use_reloader=False)
+    _start_janitor()
+    _main()
