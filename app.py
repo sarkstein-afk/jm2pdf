@@ -29,12 +29,21 @@ import sys
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
 from urllib.parse import quote
 
+import curl_cffi
 import img2pdf
 import jmcomic
+from jmcomic import JmModuleConfig, JmOption
+from jmcomic.jm_toolkit import JmImageTool
+
+# 关闭 jmcomic 的“自动更新 API 域名/启动探测”，那一步在慢网络下每次新建客户端会多花 5~6 秒。
+JmModuleConfig.FLAG_API_CLIENT_AUTO_UPDATE_DOMAIN = False
+# 不强制在创建客户端时拉 cookies（每个新域名客户端都会多一次网络请求）。
+JmModuleConfig.FLAG_API_CLIENT_REQUIRE_COOKIES = False
 from flask import (
     Flask,
     Response,
@@ -310,7 +319,7 @@ def _jpg_bytes(path):
     with Image.open(path) as im:
         out = _flatten(im)
         buf = io.BytesIO()
-        out.save(buf, "JPEG", quality=90, optimize=True)
+        out.save(buf, "JPEG", quality=80, optimize=True)
         return buf.getvalue()
 
 
@@ -342,6 +351,189 @@ def build_zip(images, zip_path):
 
 
 # ---------------------------------------------------------------- 下载任务
+# 快速管线：复用 TLS 会话的 API 客户端（解析 ~2s）、多图床并行抓图、并行解码、
+# 低质量 JPEG 直接进 PDF（PDF 更小、出站更快）。
+
+DL_WORKERS = int(os.environ.get("DL_WORKERS", "16"))
+IMG_JPEG_QUALITY = int(os.environ.get("IMG_JPEG_QUALITY", "68"))
+IMG_PAGE_WIDTH = int(os.environ.get("IMG_PAGE_WIDTH", "900"))
+IMG_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+    "Referer": "https://18comic.vip/",
+}
+# 候选 API 域名（排序后并行探测，取第一个成功的）
+API_DOMAINS = [
+    d for d in os.environ.get("API_DOMAINS", "").split(",") if d.strip()
+] or ["www.cdngwc.club", "www.cdngwc.net", "www.cdnutc.cc", "www.cdnutc.me"]
+
+_api_lock = threading.Lock()
+_api_clients = {}
+_tls = threading.local()
+_host_rank_lock = threading.Lock()
+_host_rank = []          # 成功过的 API 域名，优先复用
+
+
+def _make_client(domain):
+    opt = JmOption.default()
+    opt.client.postman.type = "curl_cffi_session"
+    cl = opt.new_jm_client(domain_list=["https://" + domain] if "://" not in domain else [domain])
+    cl.retry_times = 0  # 失败立刻换下一个域名，不在这里原地重试
+    return cl
+
+
+def _client_for(dom):
+    with _api_lock:
+        cl = _api_clients.get(dom)
+    if cl is None:
+        cl = _make_client(dom)
+        with _api_lock:
+            _api_clients[dom] = cl
+    return cl
+
+
+def _api_call(fn):
+    """按成功过的域名顺序依次调用 fn(client)，失败立刻换下一个域名。
+
+    curl_cffi session 会复用连接：暖机后单次调用 0.3~1s（旧实现每次新建 TLS 要 5~6s）。
+    """
+    order = list(_host_rank)
+    for d in API_DOMAINS:
+        if d not in order:
+            order.append(d)
+
+    last_err = None
+    for dom in order:
+        try:
+            res = fn(_client_for(dom))
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"{dom}: {type(exc).__name__}"
+            continue
+        with _host_rank_lock:
+            if dom in _host_rank:
+                _host_rank.remove(dom)
+            _host_rank.insert(0, dom)
+        return res
+    raise RuntimeError(f"所有 API 域名都失败: {last_err}")
+
+
+def _dl_session():
+    """每个工作线程一个 curl_cffi Session（线程池复用线程，等于连接池复用）。"""
+    s = getattr(_tls, "s", None)
+    if s is None:
+        s = _tls.s = curl_cffi.Session(impersonate="chrome")
+    return s
+
+
+def _image_hosts():
+    hosts = list(getattr(JmModuleConfig, "DOMAIN_IMAGE_LIST", []) or [])
+    return [h for h in hosts if isinstance(h, str) and h]
+
+
+def _guess_scramble(client, photo_id, album_id):
+    try:
+        return client.get_scramble_id(photo_id, album_id=album_id)
+    except Exception:  # noqa: BLE001
+        return "220980"
+
+
+def _fetch_image(task):
+    """抓一张原图（webp）；失败自动换图床重试。"""
+    seq, photo_id, name, hosts, job = task
+    path = f"/media/photos/{photo_id}/{name}"
+    last_err = None
+    base = seq % len(hosts)
+    for attempt in range(len(hosts) + 2):
+        host = hosts[(base + attempt) % len(hosts)]
+        try:
+            r = _dl_session().get(f"https://{host}{path}", headers=IMG_HEADERS, timeout=25)
+            if r.status_code == 200 and len(r.content) > 200:
+                if job is not None:
+                    with JOBS_LOCK:
+                        job["done_pages"] = job.get("done_pages", 0) + 1
+                return seq, photo_id, name, r.content
+            last_err = f"{host} HTTP {r.status_code}"
+        except Exception as exc:  # noqa: BLE001
+            last_err = f"{host} {type(exc).__name__}"
+    raise RuntimeError(f"图片 {photo_id}/{name} 下载失败: {last_err}")
+
+
+def _save_page(work, scramble, payload):
+    """解码打乱并转 JPEG 落盘（工作线程）。"""
+    seq, photo_id, name, raw = payload
+    with Image.open(io.BytesIO(raw)) as im:
+        im.load()
+        stem = name.rsplit(".", 1)[0]
+        try:
+            num = JmImageTool.get_num(scramble, int(photo_id), stem)
+        except Exception:  # noqa: BLE001
+            num = 0
+        if num:
+            im = JmImageTool.decode_image(num, im)
+        out = _flatten(im)
+    if IMG_PAGE_WIDTH and out.width > IMG_PAGE_WIDTH:
+        out = out.resize(
+            (IMG_PAGE_WIDTH, max(1, round(out.height * IMG_PAGE_WIDTH / out.width))),
+            Image.Resampling.LANCZOS,
+        )
+    buf = io.BytesIO()
+    out.save(buf, "JPEG", quality=IMG_JPEG_QUALITY, optimize=True, subsampling=2)
+    p = work / f"{seq:05d}.jpg"
+    p.write_bytes(buf.getvalue())
+    return p
+
+
+def _fast_download(jm_id, work, job):
+    """解析 + 多图床并行下载 + 并行解码，返回 (标题, 标签, 页数, 图片路径列表)。"""
+    album = _api_call(lambda c: c.get_album_detail(jm_id))
+    title = getattr(album, "name", "") or ""
+    tags = list(getattr(album, "tags", []) or [])
+    album_id = getattr(album, "album_id", None) or jm_id
+    total = int(getattr(album, "page_count", 0) or 0)
+    job["title"] = title
+    job["tags"] = tags
+
+    chapters = list(album)
+    # 逐章拿页列表（每个章节一次轻量请求）；章节详情与 scramble 并行取
+    def chapter_pages(ph):
+        detail = ph
+        if getattr(ph, "page_arr", None) is None:
+            detail = _api_call(lambda c: c.get_photo_detail(ph.photo_id, fetch_album=False, fetch_scramble_id=False))
+        return getattr(detail, "photo_id", None) or ph.photo_id, list(getattr(detail, "page_arr", None) or [])
+
+    with ThreadPoolExecutor(max_workers=2) as cpool:
+        chap_futures = [cpool.submit(chapter_pages, ph) for ph in chapters]
+        first_pid = chapters[0].photo_id if chapters else jm_id
+        scramble_future = cpool.submit(
+            lambda: _api_call(lambda c: c.get_scramble_id(first_pid, album_id=album_id)) if chapters else "220980"
+        )
+        chapter_lists = [f.result() for f in chap_futures]
+        scramble = scramble_future.result()
+
+    tasks = []
+    seq = 0
+    for photo_id, arr in chapter_lists:
+        for name in arr:
+            tasks.append((seq, photo_id, name))
+            seq += 1
+    if not tasks:
+        raise RuntimeError("没有解析到任何图片（JM 号可能无效）")
+    total = max(total, len(tasks))
+    job["pages"] = total
+
+    hosts = _image_hosts()
+    if not hosts:
+        raise RuntimeError("没有可用的图床域名")
+    job["status"] = "downloading"
+    job["message"] = "下载图片中…"
+    job["done_pages"] = 0
+
+    workers = max(4, min(DL_WORKERS, len(tasks)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        raw_pages = list(pool.map(_fetch_image, [(s, pid, nm, hosts, job) for s, pid, nm in tasks]))
+        job["message"] = "解码/转码中…"
+        pages = list(pool.map(lambda r: _save_page(work, scramble, r), raw_pages))
+    return title, tags, total, sorted(pages)
+
 
 def run_job(jm_id):
     job = JOBS[jm_id]
@@ -354,40 +546,28 @@ def run_job(jm_id):
                 shutil.rmtree(work, ignore_errors=True)
             work.mkdir(parents=True, exist_ok=True)
 
-            opt = jmcomic.JmOption.default()
-            opt.dir_rule.base_dir = str(work)
-            client = opt.new_jm_client()
-            album = client.get_album_detail(jm_id)
-            job["title"] = getattr(album, "name", "") or ""
-            job["pages"] = int(getattr(album, "page_count", 0) or 0)
-            job["tags"] = list(getattr(album, "tags", []) or [])
-            job["status"] = "downloading"
-            job["message"] = "下载图片中…"
-
-            jmcomic.download_album(jm_id, option=opt)
-
-            images = _collect_images(work)
-            if not images:
-                raise RuntimeError("没有下载到任何图片（JM 号可能无效，或站点暂时不可用）")
+            title, tags, total, pages = _fast_download(jm_id, work, job)
+            job["title"] = title
+            job["tags"] = tags
+            job["pages"] = total
 
             job["status"] = "packing"
             job["message"] = "打包 PDF / ZIP…"
             out_dir, pdf_path, zip_path, meta_path = _out_paths(jm_id)
             out_dir.mkdir(parents=True, exist_ok=True)
-            job["pages"] = max(job["pages"], len(images))
 
-            build_pdf(images, pdf_path)
-            build_zip(images, zip_path)
+            build_pdf(pages, pdf_path)
+            build_zip(pages, zip_path)
             try:
-                save_cover(images[0], _cover_path(jm_id))
+                save_cover(pages[0], _cover_path(jm_id))
             except Exception as exc:  # noqa: BLE001
                 print(f"[{jm_id}] cover failed: {exc}", flush=True)
 
             _merge_meta(jm_id, {
                 "jm_id": jm_id,
-                "title": job["title"],
-                "pages": job["pages"],
-                "tags": job.get("tags", []),
+                "title": title,
+                "pages": total,
+                "tags": tags,
                 "pdf_bytes": pdf_path.stat().st_size,
                 "zip_bytes": zip_path.stat().st_size,
                 "finished_at": time.time(),
@@ -398,6 +578,7 @@ def run_job(jm_id):
             job["has_pdf"] = True
             job["has_zip"] = True
             job["has_cover"] = _cover_path(jm_id).exists()
+            job["done_pages"] = total
             job["finished"] = time.time()
             shutil.rmtree(work, ignore_errors=True)
     except Exception as exc:  # noqa: BLE001
@@ -406,6 +587,18 @@ def run_job(jm_id):
         job["message"] = "下载失败"
         job["finished"] = time.time()
         print(f"[{jm_id}] FAILED: {job['error']}", flush=True)
+    finally:
+        pass
+
+
+def _warm():
+    """启动后台预热：预先建好 API 客户端并做一次调用，把 TLS 会话暖起来。"""
+    def go():
+        try:
+            _api_call(lambda c: c.get_album_detail("350234"))
+        except Exception as exc:  # noqa: BLE001
+            print("warm:", exc, flush=True)
+    threading.Thread(target=go, daemon=True).start()
 
 
 def _job_payload(jm_id, job=None):
@@ -744,4 +937,5 @@ if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] in ("adduser", "deluser", "listusers"):
         sys.exit(_cli(sys.argv))
     _start_janitor()
+    _warm()
     _main()
