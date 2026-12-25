@@ -20,7 +20,7 @@ python app.py
 # 打开 http://127.0.0.1:8765/
 ```
 
-Windows 也可以直接双击 `start.bat`（里面写死了某个内嵌 Python 路径，按需修改）。
+Windows 也可以直接双击 `start.bat`（使用系统 PATH 里的 `python`）。
 
 ## 环境变量
 
@@ -39,9 +39,33 @@ app.py                 Flask 后端（任务、封面、下载）
 templates/index.html   前端单页
 requirements.txt
 start.bat              Windows 一键启动示例
+deploy/receive-deploy.sh   服务器端 SSH 强制命令部署脚本（见下文）
+deploy/add_nginx.py    给 Nginx 加 /jm2pdf/ 反向代理的一次性脚本
+.github/workflows/deploy.yml   push 到 master 自动部署
 output/<JM号>/         产物：JM<号>.pdf、JM<号>.zip、cover.jpg、meta.json
 work/<JM号>/           下载临时目录（任务完成后自动清理）
 ```
+
+## 自动部署（GitHub Actions → SSH）
+
+`push` 到 `master` 或在 Actions 页面手动触发 `Deploy to server` 时，`.github/workflows/deploy.yml` 会：
+
+1. 打包 `app.py`、`requirements.txt`、`templates/` 为 tar.gz；
+2. 用仓库 Secrets 里的 SSH 私钥连到服务器；
+3. 服务器端 `authorized_keys` 对该公钥设了 `command="/usr/local/sbin/jm2pdf-deploy"`，把 stdin 的 tar.gz 解包并校验白名单；
+4. 安装依赖、原子替换 `/opt/jm2pdf/` 下的源码、重启 `jm2pdf.service`，最后做 HTTP 健康检查。
+
+需要在仓库 Settings → Secrets 里配置：
+
+| Secret | 值 |
+| --- | --- |
+| `DEPLOY_SSH_KEY` | 专用部署私钥（ed25519，无口令；服务器上只授予部署命令） |
+| `DEPLOY_KNOWN_HOSTS` | 服务器 `ed25519` 主机公钥行（固定主机身份，防中间人） |
+| `DEPLOY_HOST` | 服务器 IP |
+| `DEPLOY_USER` | SSH 用户（`root`） |
+
+服务器端需要预先放好 `/usr/local/sbin/jm2pdf-deploy`（来自 `deploy/receive-deploy.sh`）和 systemd 服务 `jm2pdf.service`。
+部署脚本会绕过服务器上失效的 pip 镜像，用 `-i https://pypi.org/simple` 安装 `requirements.txt`。
 
 ## API
 
