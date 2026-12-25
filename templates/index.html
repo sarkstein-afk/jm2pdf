@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JM → PDF</title>
+<style>
+  :root {
+    --bg: #0e1014;
+    --panel: #171a21;
+    --panel-2: #1e222b;
+    --line: #2a2f3a;
+    --text: #e6e8ee;
+    --muted: #8b93a3;
+    --accent: #ff7a1a;
+    --accent-2: #ff9d4d;
+    --ok: #3ddc84;
+    --err: #ff5c5c;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background:
+      radial-gradient(1200px 600px at 80% -10%, #2a1a10 0%, transparent 55%),
+      radial-gradient(900px 500px at -10% 110%, #141c2b 0%, transparent 55%),
+      var(--bg);
+    color: var(--text);
+    font-family: "Inter", "PingFang SC", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+    display: flex;
+    flex-direction: column;
+    min-height: 100%;
+  }
+  .wrap { width: 100%; max-width: 860px; margin: 0 auto; padding: 28px 20px 60px; }
+  header { text-align: center; padding: 26px 0 22px; }
+  .logo {
+    font-size: 30px; font-weight: 800; letter-spacing: .5px;
+    background: linear-gradient(90deg, #ffb36b, #ff7a1a 60%, #ff5f2e);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .logo .jm { color: var(--text); background: none; -webkit-text-fill-color: var(--text); }
+  header p { margin: 10px 0 0; color: var(--muted); font-size: 14px; }
+
+  .card {
+    background: linear-gradient(180deg, rgba(255,255,255,.03), rgba(255,255,255,0)), var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 18px;
+    margin-bottom: 16px;
+  }
+
+  .searchbar { display: flex; gap: 10px; }
+  .searchbar input {
+    flex: 1; min-width: 0;
+    background: var(--panel-2);
+    border: 1px solid var(--line);
+    color: var(--text);
+    font-size: 17px;
+    padding: 14px 16px;
+    border-radius: 12px;
+    outline: none;
+    font-variant-numeric: tabular-nums;
+    transition: border-color .15s, box-shadow .15s;
+  }
+  .searchbar input::placeholder { color: #5f6878; }
+  .searchbar input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(255,122,26,.18); }
+  .searchbar button {
+    background: linear-gradient(180deg, var(--accent-2), var(--accent));
+    color: #1a0d02;
+    font-weight: 700;
+    font-size: 16px;
+    border: 0;
+    border-radius: 12px;
+    padding: 0 26px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: filter .15s, transform .05s;
+  }
+  .searchbar button:hover { filter: brightness(1.08); }
+  .searchbar button:active { transform: translateY(1px); }
+  .searchbar button:disabled { cursor: wait; filter: grayscale(1) brightness(.7); }
+
+  .hint { margin-top: 10px; color: var(--muted); font-size: 12.5px; }
+  .hint code { color: #c9d2e2; background: var(--panel-2); padding: 1px 6px; border-radius: 5px; }
+
+  .msg { margin-top: 12px; min-height: 18px; font-size: 13.5px; }
+  .msg.err { color: var(--err); }
+  .msg.ok { color: var(--ok); }
+
+  .jobs { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 12px; }
+  .job {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    padding: 14px 16px;
+    display: flex; gap: 14px; align-items: flex-start;
+  }
+  .job .id {
+    font-weight: 800; font-size: 15px; color: var(--accent-2);
+    font-variant-numeric: tabular-nums; white-space: nowrap;
+    padding: 3px 9px; border-radius: 8px;
+    background: rgba(255,122,26,.12); border: 1px solid rgba(255,122,26,.25);
+  }
+  .job .thumb {
+    width: 92px; height: 132px; flex: 0 0 92px;
+    border-radius: 10px; overflow: hidden;
+    background: #202531; border: 1px solid var(--line);
+    display: flex; align-items: center; justify-content: center;
+    color: #4c5567; font-size: 22px;
+  }
+  .job .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .job .main { flex: 1; min-width: 0; }
+  .job .top { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .job .title { font-size: 14.5px; line-height: 1.45; word-break: break-word; margin-bottom: 8px; }
+  .job .meta { color: var(--muted); font-size: 12.5px; display: flex; gap: 10px; flex-wrap: wrap; }
+  .tags { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .tag { font-size: 11.5px; color: #b9c1d1; background: var(--panel-2); border: 1px solid var(--line); padding: 2px 8px; border-radius: 999px; }
+
+  .bar { height: 6px; border-radius: 99px; background: #262b36; overflow: hidden; margin-top: 10px; }
+  .bar > i { display: block; height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent-2), var(--accent)); transition: width .35s ease; }
+  .bar.indeterminate > i { width: 35%; animation: slide 1.2s ease-in-out infinite; }
+  @keyframes slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  .btn {
+    text-decoration: none; color: var(--text);
+    background: var(--panel-2); border: 1px solid var(--line);
+    padding: 8px 14px; border-radius: 10px; font-size: 13.5px; font-weight: 600;
+    cursor: pointer;
+  }
+  .btn.primary { background: linear-gradient(180deg, var(--accent-2), var(--accent)); color: #1a0d02; border: 0; }
+  .btn:hover { filter: brightness(1.1); }
+
+  .state { font-size: 12.5px; font-weight: 700; padding: 3px 9px; border-radius: 8px; white-space: nowrap; }
+  .state.done { color: #0f2a1b; background: var(--ok); }
+  .state.error { color: #2b0d0d; background: var(--err); }
+  .state.running { color: #2b1a08; background: var(--accent-2); }
+  .state.queued { color: #3a4252; background: #cfd6e4; }
+
+  .empty { text-align: center; color: var(--muted); padding: 26px 10px; font-size: 14px; }
+  footer { margin-top: auto; text-align: center; color: #596273; font-size: 12px; padding: 20px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo"><span class="jm">JM</span> → PDF</div>
+    <p>输入 JM 号，自动拉图、打包成 PDF（原图 ZIP 也一起给）</p>
+  </header>
+
+  <div class="card">
+    <form class="searchbar" id="form" autocomplete="off">
+      <input id="jmId" name="jm_id" placeholder="输入 JM 号，例如 1480947" inputmode="numeric" maxlength="12">
+      <button id="submitBtn" type="submit">下载</button>
+    </form>
+    <div class="hint">支持纯数字 JM 号（4~12 位）；不区分 JM / jm 前缀，直接填数字即可。例如 <code>1480947</code>。</div>
+    <div class="msg" id="msg"></div>
+  </div>
+
+  <div class="card" style="padding: 8px 8px 12px;">
+    <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px 10px;">
+      <div style="font-weight:700;font-size:14px;">任务列表</div>
+      <button class="btn" id="refresh" type="button" style="padding:6px 12px;font-size:12.5px;">刷新</button>
+    </div>
+    <ul class="jobs" id="jobs"></ul>
+    <div class="empty" id="empty">还没有任务。在上面输入 JM 号开始吧。</div>
+  </div>
+</div>
+<footer>本地服务 · 数据只存在本机 output/ 目录</footer>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const jobsEl = $('#jobs'), emptyEl = $('#empty'), msgEl = $('#msg');
+const form = $('#form'), input = $('#jmId'), submitBtn = $('#submitBtn');
+
+const stateLabel = { queued: '排队中', fetching: '解析中', downloading: '下载中', packing: '打包中', done: '已完成', error: '失败' };
+const stateClass = (s) => s === 'done' ? 'done' : s === 'error' ? 'error' : s === 'queued' ? 'queued' : 'running';
+
+function renderJob(j) {
+  const li = document.createElement('li');
+  li.className = 'job';
+  const total = j.pages || 0;
+  const done = j.done_pages || 0;
+  let pct = 0, indeterminate = false;
+  if (j.status === 'done') pct = 100;
+  else if (j.status === 'error' || j.status === 'queued' || j.status === 'fetching') { indeterminate = j.status !== 'error'; }
+  else if (total > 0) pct = Math.min(96, Math.round(done / total * 100));
+  else indeterminate = true;
+
+  const actions = [];
+  if (j.status === 'done') {
+    actions.push(`<a class="btn primary" href="api/download/${j.jm_id}/pdf">下载 PDF</a>`);
+    if (j.has_zip) actions.push(`<a class="btn" href="api/download/${j.jm_id}/zip">下载原图 ZIP</a>`);
+  }
+
+  const title = j.title || (j.status === 'error' ? '（无法解析）' : '');
+  const withCover = j.status === 'done' && j.has_cover;
+  const version = Math.round(j.finished || j.created || 0);
+  const thumb = withCover
+    ? `<div class="thumb"><img src="api/cover/${j.jm_id}?v=${version}" alt="JM${j.jm_id} 封面" loading="lazy"></div>`
+    : `<div class="thumb">${j.status === 'error' ? '!' : 'JM'}</div>`;
+  li.innerHTML = `
+    ${thumb}
+    <div class="main">
+      <div class="top"><span class="id">JM${j.jm_id}</span></div>
+      <div class="title">${title ? escapeHtml(title) : '<span style="color:var(--muted)">…</span>'}</div>
+      <div class="meta">
+        <span class="state ${stateClass(j.status)}">${stateLabel[j.status] || j.status}</span>
+        ${j.pages ? `<span>${done}/${total} 页</span>` : ''}
+        ${j.message ? `<span>${escapeHtml(j.message)}</span>` : ''}
+      </div>
+      ${j.tags && j.tags.length ? `<div class="tags">${j.tags.slice(0, 12).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('')}</div>` : ''}
+      ${j.status !== 'done' && j.status !== 'error' ? `<div class="bar ${indeterminate ? 'indeterminate' : ''}"><i style="width:${pct}%"></i></div>` : ''}
+      ${j.status === 'error' && j.error ? `<div class="msg err" style="margin-top:8px">${escapeHtml(j.error)}</div>` : ''}
+      ${actions.length ? `<div class="actions">${actions.join('')}</div>` : ''}
+    </div>`;
+  return li;
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+let pollTimer = null;
+
+async function refreshJobs() {
+  try {
+    const r = await fetch('api/jobs');
+    const list = await r.json();
+    jobsEl.innerHTML = '';
+    if (!list.length) { emptyEl.style.display = 'block'; }
+    else { emptyEl.style.display = 'none'; list.forEach(j => jobsEl.appendChild(renderJob(j))); }
+
+    const anyRunning = list.some(j => ['queued','fetching','downloading','packing'].includes(j.status));
+    if (anyRunning) {
+      if (!pollTimer) pollTimer = setInterval(refreshJobs, 1200);
+    } else {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+function setMsg(text, cls) { msgEl.textContent = text; msgEl.className = 'msg ' + (cls || ''); }
+
+form.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const id = input.value.trim().replace(/^jm/i, '').trim();
+  if (!/^\d{4,12}$/.test(id)) { setMsg('请输入 4~12 位纯数字的 JM 号。', 'err'); return; }
+  input.value = id;
+  submitBtn.disabled = true;
+  setMsg('已提交，正在排队…');
+  try {
+    const r = await fetch('api/jobs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ jm_id: id }) });
+    const data = await r.json();
+    if (!r.ok) { setMsg(data.error || '提交失败', 'err'); }
+    else { setMsg('任务已提交：JM' + id, 'ok'); }
+    await refreshJobs();
+  } catch (e) {
+    setMsg('请求失败：' + e.message, 'err');
+  } finally {
+    submitBtn.disabled = false;
+  }
+});
+
+$('#refresh').addEventListener('click', refreshJobs);
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === '/') { e.preventDefault(); input.focus(); }
+});
+
+refreshJobs();
+</script>
+</body>
+</html>
