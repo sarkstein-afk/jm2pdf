@@ -44,6 +44,24 @@
   .who { position: absolute; top: -8px; right: 0; font-size: 12.5px; color: var(--muted); }
   .who a { color: var(--accent-2); text-decoration: none; margin-left: 8px; }
 
+  @media (max-width: 560px) {
+    .wrap { padding: 18px 14px 44px; }
+    header { padding: 34px 0 18px; }
+    .logo { font-size: 25px; }
+    header p { font-size: 13px; }
+    .who { top: -14px; right: 2px; font-size: 12px; }
+    .searchbar { flex-direction: column; }
+    .searchbar button { padding: 13px 20px; }
+    .searchbar input { font-size: 16px; } /* >=16px 防止 iOS 聚焦时自动放大 */
+    .card { padding: 14px; border-radius: 14px; }
+    .job { padding: 12px; gap: 10px; }
+    .job .thumb { width: 64px; height: 92px; flex: 0 0 64px; font-size: 16px; }
+    .job .title { font-size: 13.5px; }
+    .btn { padding: 10px 14px; } /* 触摸目标更大 */
+    .job .id { font-size: 14px; }
+    .note code { word-break: break-all; }
+  }
+
   .card {
     background: linear-gradient(180deg, rgba(255,255,255,.03), rgba(255,255,255,0)), var(--panel);
     border: 1px solid var(--line);
@@ -178,6 +196,7 @@
       本机没有运行下载器时，请先在本地启动 <code>python app.py</code>，然后再点一次。
       <br>也可以复制这个链接在本机浏览器打开：<code id="localLink"></code>
       <br>还没装本地下载器？<a href="https://github.com/sarkstein-afk/jm2pdf/archive/refs/heads/master.zip" target="_blank" rel="noopener">从 GitHub 下载源码包</a>，解压后 <code>pip install -r requirements.txt</code> 再 <code>python app.py</code>。
+      <br><span style="color:var(--accent-2)">手机上：</span>若这台手机能连到你电脑所在的局域网，可以把链接里的 <code>127.0.0.1</code> 换成电脑的局域网 IP（本地启动时用 <code>HOST=0.0.0.0 python app.py</code>），链接会打开你电脑上的下载器；如果手机用的就是这台手机自己跑的下载器，链接可直接用。
     </div>
   </div>
   {% endif %}
@@ -232,6 +251,10 @@ function renderPreview(p) {
     : `<div class="thumb">JM</div>`;
   const localLink = `${LOCAL_ORIGIN}/?jm=${p.jm_id}&auto=1`;
   $('#localLink').textContent = localLink;
+  const isMobile = /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+  const installNote = isMobile
+    ? '手机上没法运行下载器？点「复制 JM 号」发给电脑，或在电脑上打开本页再点按钮。'
+    : `还没装本地下载器？<a href="https://github.com/sarkstein-afk/jm2pdf/archive/refs/heads/master.zip" target="_blank" rel="noopener">从 GitHub 下载源码包</a>，解压后 <code>pip install -r requirements.txt</code> 再 <code>python app.py</code>。`;
   box.innerHTML = `
     ${thumb}
     <div class="main">
@@ -244,6 +267,7 @@ function renderPreview(p) {
         <a class="btn primary" href="${escapeHtml(localLink)}" target="_blank" rel="noopener">本机一键下载</a>
         <button class="btn" type="button" id="copyBtn">复制 JM 号</button>
       </div>
+      <div class="note" style="margin-top:10px;">${installNote}</div>
     </div>`;
   const copyBtn = $('#copyBtn');
   if (copyBtn) {
