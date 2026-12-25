@@ -32,7 +32,7 @@
     min-height: 100%;
   }
   .wrap { width: 100%; max-width: 860px; margin: 0 auto; padding: 28px 20px 60px; }
-  header { text-align: center; padding: 26px 0 22px; }
+  header { text-align: center; padding: 26px 0 22px; position: relative; }
   .logo {
     font-size: 30px; font-weight: 800; letter-spacing: .5px;
     background: linear-gradient(90deg, #ffb36b, #ff7a1a 60%, #ff5f2e);
@@ -40,6 +40,9 @@
   }
   .logo .jm { color: var(--text); background: none; -webkit-text-fill-color: var(--text); }
   header p { margin: 10px 0 0; color: var(--muted); font-size: 14px; }
+
+  .who { position: absolute; top: -8px; right: 0; font-size: 12.5px; color: var(--muted); }
+  .who a { color: var(--accent-2); text-decoration: none; margin-left: 8px; }
 
   .card {
     background: linear-gradient(180deg, rgba(255,255,255,.03), rgba(255,255,255,0)), var(--panel);
@@ -110,7 +113,7 @@
   }
   .job .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
   .job .main { flex: 1; min-width: 0; }
-  .job .top { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+  .job .top { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; flex-wrap: wrap; }
   .job .title { font-size: 14.5px; line-height: 1.45; word-break: break-word; margin-bottom: 8px; }
   .job .meta { color: var(--muted); font-size: 12.5px; display: flex; gap: 10px; flex-wrap: wrap; }
   .tags { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
@@ -136,28 +139,49 @@
   .state.error { color: #2b0d0d; background: var(--err); }
   .state.running { color: #2b1a08; background: var(--accent-2); }
   .state.queued { color: #3a4252; background: #cfd6e4; }
+  .state.preview { color: #2b1a08; background: var(--accent-2); }
 
   .empty { text-align: center; color: var(--muted); padding: 26px 10px; font-size: 14px; }
+  .note { color: var(--muted); font-size: 12.5px; line-height: 1.7; }
+  .note a { color: var(--accent-2); }
   footer { margin-top: auto; text-align: center; color: #596273; font-size: 12px; padding: 20px; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
+    {% if current_user %}
+    <div class="who">{{ current_user }}<a href="logout">退出</a></div>
+    {% endif %}
     <div class="logo"><span class="jm">JM</span> → PDF</div>
-    <p>输入 JM 号，自动拉图、打包成 PDF（原图 ZIP 也一起给）</p>
+    {% if preview_only %}
+    <p>输入 JM 号看封面，下载交给本机的下载器</p>
+    {% else %}
+    <p>本机下载：输入 JM 号，自动拉图、打包成 PDF</p>
+    {% endif %}
   </header>
 
   <div class="card">
     <form class="searchbar" id="form" autocomplete="off">
       <input id="jmId" name="jm_id" placeholder="输入 JM 号，例如 1480947" inputmode="numeric" maxlength="12">
-      <button id="submitBtn" type="submit">下载</button>
+      <button id="submitBtn" type="submit">{{ '查封面' if preview_only else '下载' }}</button>
     </form>
-    <div class="hint">支持纯数字 JM 号（4~12 位）；不区分 JM / jm 前缀，直接填数字即可。例如 <code>1480947</code>。</div>
+    <div class="hint">纯数字 JM 号（4~12 位），直接填数字即可，例如 <code>1480947</code>。</div>
     <div class="msg" id="msg"></div>
   </div>
 
-  <div class="card" style="padding: 8px 8px 12px;">
+  {% if preview_only %}
+  <div class="card" style="display:none;" id="previewCard">
+    <div class="job" id="previewJob" style="border:0;padding:0;background:transparent;"></div>
+    <div class="note" style="margin-top:12px;">
+      点「本机一键下载」会在你的电脑上打开本地下载器 <code>http://127.0.0.1:8765/</code> 并自动开始下载；
+      本机没有运行下载器时，请先在本地启动 <code>python app.py</code>，然后再点一次。
+      <br>也可以复制这个链接在本机浏览器打开：<code id="localLink"></code>
+    </div>
+  </div>
+  {% endif %}
+
+  <div class="card" id="jobsCard" style="padding: 8px 8px 12px; {{ 'display:none;' if preview_only }} padding-top:8px;">
     <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 10px 10px;">
       <div style="font-weight:700;font-size:14px;">任务列表</div>
       <button class="btn" id="refresh" type="button" style="padding:6px 12px;font-size:12.5px;">刷新</button>
@@ -166,13 +190,70 @@
     <div class="empty" id="empty">还没有任务。在上面输入 JM 号开始吧。</div>
   </div>
 </div>
-<footer>本地服务 · 数据只存在本机 output/ 目录</footer>
+<footer>{{ '服务端只保存封面与作品信息' if preview_only else '本地服务 · 数据只存在本机 output/ 目录' }}</footer>
 
 <script>
+const PREVIEW_ONLY = {{ 'true' if preview_only else 'false' }};
+const LOCAL_ORIGIN = 'http://127.0.0.1:8765';
 const $ = (s) => document.querySelector(s);
 const jobsEl = $('#jobs'), emptyEl = $('#empty'), msgEl = $('#msg');
 const form = $('#form'), input = $('#jmId'), submitBtn = $('#submitBtn');
 
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function setMsg(text, cls) { msgEl.textContent = text; msgEl.className = 'msg ' + (cls || ''); }
+
+/* ---------------- 服务端：只查封面 ---------------- */
+async function doPreview(id) {
+  setMsg('正在解析作品信息，抓取封面…');
+  submitBtn.disabled = true;
+  try {
+    const r = await fetch('api/preview/' + id);
+    const data = await r.json();
+    if (!r.ok) { setMsg(data.error || '解析失败', 'err'); return; }
+    renderPreview(data);
+    setMsg('已解析：JM' + id, 'ok');
+  } catch (e) {
+    setMsg('请求失败：' + e.message, 'err');
+  } finally {
+    submitBtn.disabled = false;
+  }
+}
+
+function renderPreview(p) {
+  const card = $('#previewCard');
+  const box = $('#previewJob');
+  card.style.display = 'block';
+  const version = Math.round(p.fetched_at || Date.now() / 1000);
+  const thumb = p.has_cover
+    ? `<div class="thumb"><img src="api/cover/${p.jm_id}?v=${version}" alt="JM${p.jm_id} 封面"></div>`
+    : `<div class="thumb">JM</div>`;
+  const localLink = `${LOCAL_ORIGIN}/?jm=${p.jm_id}&auto=1`;
+  $('#localLink').textContent = localLink;
+  box.innerHTML = `
+    ${thumb}
+    <div class="main">
+      <div class="top"><span class="id">JM${p.jm_id}</span>
+        <span class="state preview">封面预览</span>
+        ${p.pages ? `<span class="meta" style="margin:0">${p.pages} 页</span>` : ''}</div>
+      <div class="title">${p.title ? escapeHtml(p.title) : '<span style="color:var(--muted)">（无标题）</span>'}</div>
+      ${p.tags && p.tags.length ? `<div class="tags">${p.tags.slice(0, 12).map(t => `<span class="tag">${escapeHtml(t)}</span>`).join('')}</div>` : ''}
+      <div class="actions">
+        <a class="btn primary" href="${escapeHtml(localLink)}" target="_blank" rel="noopener">本机一键下载</a>
+        <button class="btn" type="button" id="copyBtn">复制 JM 号</button>
+      </div>
+    </div>`;
+  const copyBtn = $('#copyBtn');
+  if (copyBtn) {
+    copyBtn.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(p.jm_id); setMsg('已复制 JM' + p.jm_id, 'ok'); }
+      catch (e) { setMsg('复制失败：' + e.message, 'err'); }
+    });
+  }
+}
+
+/* ---------------- 本地：整本下载任务 ---------------- */
 const stateLabel = { queued: '排队中', fetching: '解析中', downloading: '下载中', packing: '打包中', done: '已完成', error: '失败' };
 const stateClass = (s) => s === 'done' ? 'done' : s === 'error' ? 'error' : s === 'queued' ? 'queued' : 'running';
 
@@ -217,10 +298,6 @@ function renderJob(j) {
   return li;
 }
 
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
 let pollTimer = null;
 
 async function refreshJobs() {
@@ -242,13 +319,7 @@ async function refreshJobs() {
   }
 }
 
-function setMsg(text, cls) { msgEl.textContent = text; msgEl.className = 'msg ' + (cls || ''); }
-
-form.addEventListener('submit', async (ev) => {
-  ev.preventDefault();
-  const id = input.value.trim().replace(/^jm/i, '').trim();
-  if (!/^\d{4,12}$/.test(id)) { setMsg('请输入 4~12 位纯数字的 JM 号。', 'err'); return; }
-  input.value = id;
+async function submitJob(id) {
   submitBtn.disabled = true;
   setMsg('已提交，正在排队…');
   try {
@@ -262,15 +333,38 @@ form.addEventListener('submit', async (ev) => {
   } finally {
     submitBtn.disabled = false;
   }
+}
+
+form.addEventListener('submit', async (ev) => {
+  ev.preventDefault();
+  const id = input.value.trim().replace(/^jm/i, '').trim();
+  if (!/^\d{4,12}$/.test(id)) { setMsg('请输入 4~12 位纯数字的 JM 号。', 'err'); return; }
+  input.value = id;
+  if (PREVIEW_ONLY) { await doPreview(id); return; }
+  await submitJob(id);
 });
 
-$('#refresh').addEventListener('click', refreshJobs);
+const refreshBtn = $('#refresh');
+if (refreshBtn) refreshBtn.addEventListener('click', refreshJobs);
 
 document.addEventListener('keydown', (e) => {
   if (e.key === '/') { e.preventDefault(); input.focus(); }
 });
 
-refreshJobs();
+/* ---------------- 初始化 ---------------- */
+const params = new URLSearchParams(location.search);
+const urlJm = (params.get('jm') || '').trim().replace(/^jm/i, '').trim();
+if (!PREVIEW_ONLY) {
+  refreshJobs();
+  if (/^\d{4,12}$/.test(urlJm)) {
+    input.value = urlJm;
+    const auto = params.get('auto') === '1';
+    if (auto) { submitJob(urlJm); }
+  }
+} else if (/^\d{4,12}$/.test(urlJm)) {
+  input.value = urlJm;
+  doPreview(urlJm);
+}
 </script>
 </body>
 </html>

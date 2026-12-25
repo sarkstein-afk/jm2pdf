@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{ '注册' if mode == 'register' else '登录' }} · JM → PDF</title>
+<style>
+  :root { --bg:#0e1014; --panel:#171a21; --panel-2:#1e222b; --line:#2a2f3a; --text:#e6e8ee; --muted:#8b93a3; --accent:#ff7a1a; --accent-2:#ff9d4d; --ok:#3ddc84; --err:#ff5c5c; }
+  * { box-sizing:border-box; }
+  html,body { height:100%; }
+  body { margin:0; background:radial-gradient(1200px 600px at 80% -10%, #2a1a10 0%, transparent 55%), radial-gradient(900px 500px at -10% 110%, #141c2b 0%, transparent 55%), var(--bg); color:var(--text); font-family:"Inter","PingFang SC","Microsoft YaHei",system-ui,-apple-system,sans-serif; display:flex; align-items:center; justify-content:center; min-height:100%; padding:24px; }
+  .box { width:100%; max-width:380px; background:linear-gradient(180deg, rgba(255,255,255,.03), rgba(255,255,255,0)), var(--panel); border:1px solid var(--line); border-radius:16px; padding:26px 24px; }
+  .logo { text-align:center; font-size:24px; font-weight:800; letter-spacing:.5px; background:linear-gradient(90deg,#ffb36b,#ff7a1a 60%,#ff5f2e); -webkit-background-clip:text; background-clip:text; color:transparent; margin-bottom:4px; }
+  .logo .jm { color:var(--text); -webkit-text-fill-color:var(--text); }
+  .sub { text-align:center; color:var(--muted); font-size:13px; margin-bottom:20px; }
+  label { display:block; font-size:12.5px; color:var(--muted); margin:14px 0 6px; }
+  input { width:100%; background:var(--panel-2); border:1px solid var(--line); color:var(--text); font-size:15px; padding:12px 14px; border-radius:10px; outline:none; }
+  input:focus { border-color:var(--accent); box-shadow:0 0 0 3px rgba(255,122,26,.18); }
+  button { width:100%; margin-top:20px; background:linear-gradient(180deg,var(--accent-2),var(--accent)); color:#1a0d02; font-weight:700; font-size:15px; border:0; border-radius:10px; padding:12px; cursor:pointer; }
+  button:hover { filter:brightness(1.08); }
+  .err { margin-top:14px; color:var(--err); font-size:13px; }
+  .foot { margin-top:18px; text-align:center; font-size:13px; color:var(--muted); }
+  .foot a { color:var(--accent-2); text-decoration:none; }
+</style>
+</head>
+<body>
+<div class="box">
+  <div class="logo"><span class="jm">JM</span> → PDF</div>
+  <div class="sub">{{ '注册一个新账号' if mode == 'register' else '登录后使用' }}</div>
+  <form method="post" action="{{ 'register' if mode == 'register' else 'login' }}">
+    <input type="hidden" name="next" value="{{ next or '/' }}">
+    <label for="u">用户名</label>
+    <input id="u" name="username" value="{{ username or '' }}" autocomplete="username" autofocus required>
+    <label for="p">密码</label>
+    <input id="p" name="password" type="password" autocomplete="{{ 'new-password' if mode == 'register' else 'current-password' }}" required>
+    {% if mode == 'register' %}
+    <label for="p2">再输一次密码</label>
+    <input id="p2" name="password2" type="password" autocomplete="new-password" required>
+    {% if code_required %}
+    <label for="c">邀请码</label>
+    <input id="c" name="code" required>
+    {% endif %}
+    {% endif %}
+    {% if error %}<div class="err">{{ error }}</div>{% endif %}
+    <button type="submit">{{ '注册并登录' if mode == 'register' else '登录' }}</button>
+  </form>
+  <div class="foot">
+    {% if mode == 'login' %}
+      {% if allow_register %}<a href="register">没有账号？去注册</a>{% endif %}
+    {% else %}
+      <a href="login">已有账号？去登录</a>
+    {% endif %}
+  </div>
+</div>
+</body>
+</html>
