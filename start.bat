@@ -1,12 +1,12 @@
 @echo off
 chcp 65001 >nul
 cd /d %~dp0
-set PY=C:\Users\sasa\.dsh\dsh-runtimes\dsh-primary-runtime\dependencies\python\python.exe
-if not exist "%PY%" (
-  echo 找不到内嵌 Python: %PY%
+where python >nul 2>nul
+if errorlevel 1 (
+  echo 找不到 python，请先安装 Python 3.10+ 并加入 PATH
   pause
   exit /b 1
 )
 echo 启动 JM -> PDF 站: http://127.0.0.1:8765/
-"%PY%" app.py
+python app.py
 pause
