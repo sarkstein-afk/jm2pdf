@@ -491,8 +491,10 @@ def _job_from_meta(jm_id, meta):
 
 # ---------------------------------------------------------------- 路由
 
-@app.get("/healthz")
+@app.route("/healthz", methods=["GET", "OPTIONS"])
 def healthz():
+    if request.method == "OPTIONS":
+        return ("", 204)
     return Response("ok", mimetype="text/plain")
 
 
@@ -503,11 +505,6 @@ def _health_cors(resp):
         resp.headers["Access-Control-Allow-Private-Network"] = "true"
         resp.headers["Access-Control-Allow-Headers"] = "*"
     return resp
-
-
-@app.route("/healthz", methods=["OPTIONS"])
-def healthz_options():
-    return ("", 204)
 
 
 @app.get("/")
